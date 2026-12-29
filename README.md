@@ -2,143 +2,286 @@
 
 [![CI](https://github.com/Sudharsan0320/tariff-audit-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/Sudharsan0320/tariff-audit-engine/actions/workflows/ci.yml)
 
-A production-grade rebuild of an electricity tariff billing audit tool.
-It recalculates customer bills under multiple rate schedules to find savings.
+A personal portfolio project that audits electricity bills. It reads utility
+tariff books into a versioned database, recomputes what a bill should have
+charged, and reports each line against what was billed.
 
-Built from scratch to practice: versioned data, validated ingestion,
-tested billing logic, and an idempotent pipeline.
+## What it does
 
-Key design: tariffs are fully data-driven — no state or schedule is hardcoded.
-Rates are sourced from utility PDFs via per-utility parsers, stored as
-versioned rows with a draft → active lifecycle and a validation gate.
+- Parses tariff PDFs into draft versions of rate components and rules, then
+  activates a version after it passes its checks.
+- Ingests monthly bill history from a Dominion Energy Virginia account report
+  (native PDF text, no OCR).
+- Recomputes bill lines with `Decimal` arithmetic and stores a verdict per line.
+- Reprices a bill under other schedules, compares tariff versions, and serves
+  the results through a FastAPI service and a single-page web UI.
+
+## Verified numbers
+
+These are recorded in
+[`docs/tariff-extraction-design.md`](docs/tariff-extraction-design.md), except
+the Pepco SOS update, which was recorded at its 2026-11-11 primary-database
+landing and is not yet in the design doc. The data behind them is local-only, so
+they cannot be reproduced from this repository alone.
+
+- The Dominion tariff set has 448 components and 112 tariff rules.
+  - The 448 is the whole Dominion set: 245 Amendment 12 schedule components,
+    181 Amendment 12 rider components, and 22 from a separate `RIDER GEN` sheet.
+    The 112 are the tariff rule rows stored in `tariff_rules`.
+- The pilot bills are on schedule VE-120.
+- Usage history: 31 bills, 894 charge rows.
+- Pilot: 93 of 96 pilot lines matched; the other 3 are Virginia Tax Surcharge
+  lines, itemized out of scope (one per pilot bill); no misbills found in the
+  in-scope lines.
+  - The pilot is three bills (August to October 2025) for one account.
+- Pilot totals: $95.75, $101.67, $114.45. These in-scope totals exclude that tax.
+
+Tariff books stored in the primary database, as recorded on 2026-11-11:
+
+| Utility | Active versions | Components | Rules | How it was read |
+|---|---:|---:|---:|---|
+| Dominion Energy Virginia | 41 | 448 | 112 | hand-written parsers |
+| Appalachian Power (VA) | 44 | 573 | 153 | AI extraction |
+| Pepco (DC) | 43 (plus 24 superseded) | 539 | 290 | AI extraction |
+
+Real bills have been audited for Dominion only.
+
+## How it works
+
+1. **Intake.** An uploaded PDF is saved by content hash, identified from its own
+   text, and routed by utility. An unidentified document creates no rows.
+2. **Extraction.** Dominion uses hand-written parsers. Other detected tariff
+   books go to an AI adapter (Anthropic API) that reads one schedule at a time.
+   Code stores a rate only if both the quoted text and the number are found on
+   the cited page; rules need the quote. Rejected items go to a review queue.
+3. **Lifecycle.** Versions start as `draft`, are validated, become `active`, and
+   are marked `superseded` when replaced. On the AI extraction route, activation
+   is automatic when both gates and draft validation pass; there is no human
+   approval step. Dominion uploads through the API stay as validated drafts until
+   the operator activates them. Rejected items go to the review queue for the
+   operator.
+4. **Audit.** The billing engine picks the active version covering the bill
+   period and evaluates its components. Bill labels are mapped to components in
+   the reviewed file [`docs/bill-label-mapping.json`](docs/bill-label-mapping.json).
+   Bills with no loaded and activated version are refused; the refusal keeps
+   unchecked verdicts out.
+5. **Analysis.** Separate database schemas hold marts, features, forecasts,
+   segments, anomaly scores and monitoring findings, built from the stored data.
+
+ML/AI never calculates charges or verdicts; AI extraction proposes rates that
+must pass the validation gate before activation. AI extraction does supply
+the stored rates for the non-Dominion books, after the page checks above; the
+checks show that a number is on the page, not that it was labelled correctly.
+The anomaly model (an IsolationForest) only ranks bills for a person to look at.
+The Q&A assistant and the forecasts use no language model.
 
 ## Project structure
 
-- `src/create_db.py` — creates the versioned tariff database
-  (`tariff_versions`, `tariff_components`, `tariff_rules`)
-- `src/read_pdf.py` — explores a tariff PDF: extracts text and tables
-- `src/parse_rider_gen.py` — parses the Dominion Rider GEN PDF into
-  draft version + component rows (idempotent: safe to re-run)
-- `src/parse_rider.py` — parses the Amendment 12 individual rider sheets into
-  versioned component rows
-- `src/load_rules.py` — loads the reviewed schedule/rider rules inventory
-  into `tariff_rules` with per-version count checks
-- `src/validate_draft.py` — checks every draft version, components, and rules;
-  reports failures without changing the database
-- `src/activate_version.py` — validates and activates a draft by version ID,
-  closing the previous active version in the same transaction
-- `src/inspect_db.py` — helper: lists the tables in the database
-- `src/normalize_schedule.py` — maps bill-side rate codes onto tariff
-  schedule codes (`VE-110` → `110`)
-- `src/parse_account_profile.py` — extracts a Dominion EAP account profile
-  from native PDF text (no OCR)
-- `src/parse_usage.py` — extracts an EAP draft with monthly history,
-  charge-line rows, and annual-summary witnesses; writes no database rows
-- `src/validate_usage.py` — validates monthly usage drafts against the U1 schema
-- `src/ingest_usage_history.py` — validates and transactionally loads U1
-  accounts, bills, and bill charges; exact re-ingestion is a no-op
-- `src/billing_engine.py` — resolves active tariff versions and evaluates
-  tariff components with `Decimal`
-- `src/audit_bills.py` — maps bill labels, recomputes pilot bills, and stores
-  idempotent audit runs and line verdicts
-- `src/ingest_usage.py` — earlier account-profile scaffold, retained separately
-- `data/` — raw PDFs and the SQLite database (never committed to git)
-- `tests/` — unit tests mirroring src/
-- `docs/bill-label-mapping.json` — reviewed bill-label dispositions and
-  applicability notes
-- `docs/` — learning notes
+### Core spine
 
-Run the lifecycle gate, then activate a version only after it passes:
+Database, validation, activation, billing and audit.
+
+- `src/db.py` — SQLite or Postgres connection, chosen by environment variable
+- `src/create_db.py` — creates the tables
+- `src/validate_draft.py` — checks draft versions, components and rules
+- `src/activate_version.py` — activates a validated draft and closes the
+  version it replaces
+- `src/billing_engine.py` — resolves versions and evaluates components
+- `src/audit_bills.py` — recomputes bills and stores audit runs and verdicts
+- `src/normalize_schedule.py` — `VE-120` on a bill to schedule `120`
+- `src/run_pipeline.py` — runs the Dominion build from
+  [`docs/pipeline-manifest.json`](docs/pipeline-manifest.json)
+
+### Parsers, intake and loading
+
+- `src/document_intake.py` — save, identify and route an upload
+- `src/parser_contract.py` — the contract a tariff adapter must meet
+- `src/parse_schedule.py`, `src/parse_rider.py`, `src/parse_rider_gen.py` —
+  Dominion schedules, riders and the `RIDER GEN` sheet
+- `src/create_cross_reference_versions.py` — versions for schedules that are
+  referenced but have no sheet
+- `src/load_rules.py` — loads the reviewed Dominion rules inventory
+- `src/parse_apco.py` — hand-written Appalachian parser (not the upload route)
+- `src/csv_rate_parser.py` — second adapter, showing the contract is not
+  PDF-only
+- `src/parse_account_profile.py`, `src/parse_usage.py`,
+  `src/validate_usage.py`, `src/ingest_usage_history.py`,
+  `src/enrich_determinants.py` — account, usage and bill ingestion
+- `src/ingest_usage.py` — earlier account-profile loader, kept separately
+- `src/read_pdf.py`, `src/explore_amendment.py`, `src/inspect_db.py` —
+  exploration helpers
+
+### AI extraction
+
+- `src/ai_extract.py` — model client, response cache and page verification
+- `src/packet_pipeline.py` — runs the rates and rules passes per schedule
+- `src/structured_proposals.py` — AI-proposed structured rules, verified in code
+- `src/structured_rules.py` — structured rules derived from stored rule text by
+  fixed patterns
+- `src/extraction_eval.py` — replays cached readings and records a run ledger
+
+### Audit features
+
+- `src/audit_report.py`, `src/citations.py` — Markdown report and page citations
+- `src/schedule_review.py`, `src/schedule_comparison.py`,
+  `src/repricing_reasons.py` — reprice under other schedules and explain the
+  difference
+- `src/lookback.py`, `src/line_validation.py`, `src/portfolio.py` — back-bill
+  lookback, line flags, multi-site ranking
+- `src/tariff_diff.py`, `src/tariff_alerts.py`, `src/impact_analysis.py` —
+  version differences and their effect on a bill
+- `src/anomaly.py`, `src/weather_check.py` — rule-based anomaly flags with
+  degree-day context
+- `src/urdb_reconcile.py` — compares stored rates with a URDB extract
+- `src/parse_review.py`, `src/review_status.py` — review queue
+
+### Data and ML
+
+- `src/mart_build.py`, `src/store_util.py` — star schema with reconciliation
+- `src/feature_pipeline.py` — versioned per-bill features
+- `src/ds_analysis.py` — HTML analysis report
+- `src/forecasting.py` — three-month usage and cost estimates
+- `src/segmentation.py` — rule-based bill segments
+- `src/anomaly_detection.py` — IsolationForest ranking
+- `src/monitoring.py` — staleness, queue and coverage findings
+- `src/qa_assistant.py` — pattern-matched tariff questions, answered with
+  citations or refused
+
+### API and UI
+
+- `src/api.py` — FastAPI service
+- `src/static/index.html` — web UI (tariffs, bills, audits, upload)
+- `src/tariff_catalog.py` — read-only catalog behind the Tariffs page
+
+### Operator
+
+- `src/operator_actions.py` — command-line list, correct and dismiss for review
+  items; corrections pass the same verifier, and actions are logged append-only
+
+### One-off backfills and migrations
+
+- `src/book_label_backfill.py`, `src/schedule_kind_backfill.py`
+- `src/citation_backfill.py`, `src/tariff_rules_citations_backfill.py`
+- `src/pepco_terms.py` — derives Pepco season and tier bounds (the billing
+  engine reads the result)
+- `src/migrate_source_file_paths.py`
+- `src/compare_databases.py` — content comparison of two pipeline databases
+
+### Airflow and docs
+
+- `dags/account_audit.py`, `dags/tariff_book_ingestion.py`,
+  `dags/daily_checks.py`, `dags/mart_build.py`, `dags/feature_build.py`,
+  `dags/analytics_builds.py` (forecast, segment, anomaly and extraction-eval
+  DAGs), `dags/tariff_common.py` (shared helpers). All are manual except
+  `daily_checks`; all are created paused.
+- `docs/` — design notes, phase summaries, the label mapping, the pipeline
+  manifest and the rules inventory
+
+## How to run it
+
+The source PDFs, databases and extraction caches are not in the repository. A
+fresh clone builds and boots, but holds no tariffs or bills until you supply the
+files named in `docs/pipeline-manifest.json`.
+
+Docker (Postgres and the API):
 
 ```sh
-python src/load_rules.py
-python src/validate_draft.py
-python src/activate_version.py <version_id>
+cp .env.example .env    # set your own password
+docker compose up -d
+docker compose run --rm api python src/run_pipeline.py
 ```
 
-Review a native-PDF Dominion EAP draft, then run the validated U1 loader:
+Then open `http://127.0.0.1:8000/` (API explorer at `/docs`).
+
+Without Docker the database defaults to `data/tariffs.db` (SQLite); set
+`TARIFF_DB_URL` to use Postgres.
 
 ```sh
-python src/create_db.py
-python src/parse_usage.py data/raw/1172485896__EAP_Report.pdf
-python src/ingest_usage_history.py data/raw/1172485896__EAP_Report.pdf
-python src/audit_bills.py
+pip install -r requirements.txt
+python src/run_pipeline.py --dry-run
+python src/run_pipeline.py
+uvicorn src.api:app
 ```
+
+Airflow is optional: `docker compose --profile airflow up -d`. Set the
+`AIRFLOW_*` values in `.env` first. DAGs target a scratch database
+(`AIRFLOW_TARIFF_DB`) that you create yourself.
+
+AI extraction needs `ANTHROPIC_API_KEY`. The stock Docker stack does not pass it
+to the containers, so there a non-Dominion tariff upload is saved but not
+extracted.
+
+## Tests, CI and security posture
+
+- `tests/` and `data/` are local-only and not in the repository.
+- The last recorded suite result is 552 passed, 2 skipped (2026-11-11, end of
+  [`docs/tariff-extraction-design.md`](docs/tariff-extraction-design.md)).
+- CI is a build-and-boot smoke test that does not run the test suite.
+- The API binds to localhost with no authentication (deliberate single-user
+  posture). Inside Docker it listens on `0.0.0.0` in the container, and Compose
+  publishes it on the host's `127.0.0.1` only. Do not expose it to a network.
 
 ## Status
 
-- Phase 1: project setup — done (scaffold, venv, requirements, first commit, GitHub)
-- Phase 2: versioned tariff database — done (tables built; version-chain lookup
-  proven: a bill date resolves to exactly one active version)
-- Phase 3: PDF tariff ingestion — complete; 40 Amendment 12 v12 versions
-  active (41 total active versions), with 448 components and 112 tariff rules
-- Amendment 12 schedules: 24 active versions with 245 components
-- Amendment 12 riders: 16 active versions with 181 components; the separate
-  April `RIDER GEN` v1 remains active with 22 components
-- Phase 4: validated native-PDF usage ingestion — complete. New Kent has 31
-  stored bills (9 partial-source 2023, 12 complete 2024, 10 YTD 2025) and 894
-  retained detail charge rows. V6 excludes the duplicate `Basic Customer Chg`
-  line after exact per-bill reconciliation; V7a requires detail = subtotal =
-  total, while V7b reports annual variances without blocking. The 2024 and 2025
-  billed variances are +$10.03 and +$6.20 with exact kWh; 2023 Jan–Mar is absent
-  from the source and is not synthesized. Repeat ingestion is a no-op with an
-  unchanged three-table snapshot hash. The legacy profile scaffold remains
-  separate; CSV ingestion is not used, and scanned PDFs/OCR remain out of scope.
-- Phase 5: complete for the August–October 2025 VE-120 pilot. Generic bill
-  determinants are stored in `bill_determinants`; the enrichment added 96
-  rows while preserving the `accounts`, `bills`, and `bill_charges` snapshot.
-  The checked-in [`bill-label-mapping.json`](docs/bill-label-mapping.json)
-  dispositions all 32 pilot labels. The current mapping version has three
-  runs and 96 line verdicts in `audit_runs`/`audit_lines` (prior mapping
-  versions remain separately recorded); every pilot line is accounted for,
-  all 16 direct mappings reproduce their billed amounts, and the three
-  like-for-like totals match exactly ($95.75, $101.67, and $114.45).
-  Tax remains itemized and out of scope. The optional G-CM contribution is
-  not applied without election data; minimum charge is not evaluated without
-  a contracted amount. Schedule 110 is repriced for information, but
-  eligibility is not established, so no cheaper-rate flag is raised. A
-  separate price-anomaly check is unavailable because stored bill lines do
-  not include printed unit rates.
-- Phase 6: testing — complete. Suite grew 57 → 191 tests with 90% coverage and hand-computed money values; golden tests freeze the 41 versions' counts, 112 rules, 31 bills / 894 charges, and the pilot totals; deliberate mutations are caught. Tests stay local-only.
-- Phase 7: complete. One command, `python src/run_pipeline.py`, builds the
-  whole database from the checked-in [`pipeline-manifest.json`](docs/pipeline-manifest.json)
-  (schema, parse, rules, validate, activate, ingest, enrich, audit), stops at
-  the first failing stage, and writes a JSON run record to `data/logs/`. A
-  re-run changes nothing: a fresh build matches the live database's content
-  (surrogate ids, timestamps, superseded audit history, and the legacy
-  `usage_accounts` row excluded), and a run against the live database was a
-  verified no-op. `--stage`, `--from-stage`, and `--dry-run` are available.
-- Phase 8: complete. Postgres is the primary database and runs as a Docker
-  stack (`docker compose up`: `postgres` + `api`); `data/tariffs.db` is kept as
-  the frozen pre-Phase-8 SQLite artifact. `src/db.py` selects the database from
-  `TARIFF_DB_URL` (default: the SQLite file, so the existing workflow is
-  unchanged). A FastAPI app (`src/api.py`) exposes versions, bills and audit
-  verdicts and accepts tariff and bill PDF uploads through the same parsers and
-  gates (refusals are 4xx with the failure list); `/` serves a one-file upload
-  page and `/docs` the API explorer. The audit snapshot hash no longer depends
-  on surrogate ids. GitHub Actions runs a build-and-boot smoke on every push
-  (not the test suite, which stays local). The API binds to localhost with no
-  authentication — a deliberate single-user posture. Run it:
-  `cp .env.example .env && docker compose up -d`, then
-  `docker compose run --rm api python src/run_pipeline.py` and open
-  `http://127.0.0.1:8000/`.
-- Path C is decided: a personal portfolio engine (OpenTariff stays a possible
-  future contribution). Later work is recorded below.
+### Roadmap (complete)
 
-## Post-roadmap continuation
+1. Project setup
+2. Versioned tariff database
+3. Tariff PDF ingestion (Dominion Amendment 12)
+4. Validated usage ingestion
+5. Billing engine and pilot audit (`378e077`)
+6. Test phase (`eba6778`)
+7. Idempotent pipeline (`ee73546`)
+8. Postgres, FastAPI, Docker, CI (`2a24ec0`, `86a9842`, `5f4cf0e`)
 
-Each stage is documented in [`docs/tariff-extraction-design.md`](docs/tariff-extraction-design.md).
+### After the roadmap
 
-- B1 — evidence citations: every tariff component carries its source page and cell.
-- B2 — audit report: a deterministic Markdown report per audit run, with a reconciliation guard.
-- B16 — all-schedule repricing, a human review step for schedule choice, and a side-by-side comparison.
-- Web UI — one dark, keyboard-driven page for tariffs, bills, audits, schedule review and uploads.
-- B3 + B4 — tariff version diff and change alerts with a sample-bill impact.
-- Lifecycle fix — a replaced version becomes `superseded`, so a schedule can be re-versioned repeatedly.
-- B5 + B6 — back-bill lookback over stored audits and line-item validation flags.
-- B7 — reconciliation of parsed rates against the public URDB dataset (live run: zero counterparts, as expected for these schedules).
-- B9 + B15 — parse-review queue for shaky parse results, and a tested contract every parser adapter must meet (a CSV adapter proves it).
-- B11 + B12 — anomaly flags (unit cost, usage, schedule change) with degree-day weather context.
-- B14 — multi-site portfolio ranking by total overcharged.
+In commit order. Each "doc" name is a section of
+[`docs/tariff-extraction-design.md`](docs/tariff-extraction-design.md).
 
-Final suite: 343 tests, all passing (local-only).
+| Stage | What it added | Commit | Doc section |
+|---|---|---|---|
+| 1 (B1) | Page citation on every parsed component | `8241f9e` | Stage 1 |
+| 2 (B2) | Audit report | `ca91a50` | Stage 2 |
+| 3 (B16) | All-schedule repricing with human review | `af6e0b5` | Stage 3 |
+| 4 | Web UI | `7c5f36a` | Continuation complete |
+| 5 (B3+B4) | Version diff and change alerts | `c1d33e1` | Stage 5 |
+| 6 (B5+B6) | Lookback and line validation | `dd1869d` | Stage 6 |
+| 5.5 | `superseded` status | `be39a7a` | Stage 5.5 |
+| 7 (B7) | URDB reconciliation | `411fdf0` | Stage 7 |
+| 8 (B9+B15) | Review queue and parser contract | `6c35628` | Stage 8 |
+| 9 (B11+B12) | Anomaly flags and weather check | `2cae4a7` | Stage 9 |
+| 10 (B14) | Portfolio view | `b0ada1a` | Stage 10 |
+| 11A, 11B | Universal upload, AI extraction | `2ebba26`, `6eebd02` | Stage 11, Stage 11B |
+| 11C, 11D | Calculation for another utility, schedule sweep, plain upload results | `91ec22f` | Stage 11C, Task 4f |
+| 12 (to 12k) | Packet pipeline, structured rules, Pepco DC, repricing reasons | `91ec22f` | Tasks 12a–12k, Promotions A and B |
+| 12s, 12t | Book labels and Tariffs page | `4e97fa9` | Tasks 12s, 12t |
+| B19 | Airflow | `4e97fa9` | B19 |
+| B20, B27, B17 | Marts, features, analysis | `4e97fa9` | B20, B27, B17 |
+| B21, B23, B18 | Forecasts, segments, ML anomaly ranking | `4e97fa9` | B21, B23, B18 |
+| B24, B25, B26 | Monitoring, extraction evaluation, Q&A | `4e97fa9` | B24, B25, B26 |
+| B22 | Tariff-change impact (on Pepco rate years) | `4e97fa9` | B22 completion |
+| B30 | Python 3.12 and pinned requirements | `4e97fa9` | B30 re-run, Task C |
+| — | Operator tool | `4e97fa9` | Staff console removal |
+
+A staff console with accounts was built in Stage 12 and then removed
+(`4e97fa9`, `16eab48`).
+
+## Known limits
+
+- Bill ingestion reads only the Dominion account report, and the audit evidence
+  is one account and three pilot bills.
+- Only Amendment 12 is loaded for Dominion, so there is no older Dominion version
+  to audit earlier or July 2025 straddle bills against, or to diff.
+- Taxes are not recomputed. Contracted minimum charges and optional elections
+  are not applied without the data for them.
+- The engine does not evaluate tiered `usd_per_kw` groups or `usd_per_rkva`.
+- AI extraction is incomplete for some schedules (unreadable pages, truncated
+  output, missing rate years). The review queue had 113 open items as last
+  recorded (2026-11-11).
+- Forecasts and anomaly scores rest on 31 bills and are estimates or
+  prioritization, not findings.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).

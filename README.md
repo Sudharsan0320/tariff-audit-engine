@@ -214,9 +214,12 @@ extracted.
 ## Tests, CI and security posture
 
 - `tests/` and `data/` are local-only and not in the repository.
-- The last recorded suite result is 552 passed, 2 skipped (2026-11-11, end of
+- The last recorded local suite result is 552 passed, 2 skipped (2026-11-11, end of
   [`docs/tariff-extraction-design.md`](docs/tariff-extraction-design.md)).
-- CI is a build-and-boot smoke test that does not run the test suite.
+- `public_tests/` holds the synthetic seeded-misbill suite (13 tests), and CI
+  runs it on every push.
+- CI is a build-and-boot smoke test plus those public tests; it does not run the
+  full local suite.
 - The API binds to localhost with no authentication (deliberate single-user
   posture). Inside Docker it listens on `0.0.0.0` in the container, and Compose
   publishes it on the host's `127.0.0.1` only. Do not expose it to a network.

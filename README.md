@@ -19,10 +19,9 @@ charged, and reports each line against what was billed.
 ## Verified numbers
 
 These are recorded in
-[`docs/tariff-extraction-design.md`](docs/tariff-extraction-design.md), except
-the Pepco SOS update, which was recorded at its 2026-11-11 primary-database
-landing and is not yet in the design doc. The data behind them is local-only, so
-they cannot be reproduced from this repository alone.
+[`docs/tariff-extraction-design.md`](docs/tariff-extraction-design.md). The data
+behind them is local-only, so they cannot be reproduced from this repository
+alone.
 
 - The Dominion tariff set has 448 components and 112 tariff rules.
   - The 448 is the whole Dominion set: 245 Amendment 12 schedule components,
@@ -214,7 +213,7 @@ extracted.
 ## Tests, CI and security posture
 
 - `tests/` and `data/` are local-only and not in the repository.
-- The last recorded local suite result is 552 passed, 2 skipped (2026-11-11, end of
+- The last recorded local suite result is 568 passed, 2 skipped (2026-11-11, end of
   [`docs/tariff-extraction-design.md`](docs/tariff-extraction-design.md)).
 - `public_tests/` holds the synthetic seeded-misbill suite (13 tests), and CI
   runs it on every push.

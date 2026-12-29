@@ -3876,3 +3876,38 @@ Airflow image's constrained set (e.g. pydantic 2.14.3 vs 2.12.5). Restore point:
 **Clone proof** (`tariff_remove_console_20261111`, no console code present): the APCo book replayed from cache with a call-refusing client (0 model calls, 0 structured calls) re-queued the 7 Appalachian replay items (49–55, deleted on the clone first) identically in every field; versions/components/rules unchanged. The Stage 8 scan ran (25 `zero_rate_unexpected` items newly queued on the clone — pre-existing data state, scan candidates unchanged by this task). A monitoring run recorded 25 findings in the monitor tables, 0 delivery; versus the previous run only the four `staff_decisions:*` checks are gone.
 
 **Suite.** 585 → 552 passed (2 skipped): −44 console tests, +11 operator tests; `tests/test_monitoring.py` kept its count (two outbox tests replaced by two findings-only tests).
+
+## Pepco SOS landing (2026-11-11)
+
+Recorded from the 2026-11-11 primary-database landing.
+
+**What landed.** Rider SOS (Standard Offer Service) landed on the primary. SOS was one of two Pepco sections with no stored
+version; SCADRRC still has none. SOS had no version because its reading output had truncated.
+
+**Before the landing: Fix 2.** Fix 2's primary step, listed as pending above, ran on 2026-11-11 through the operator CLI. It
+dismissed 29 stale Pepco queue rows (18 `rate_year_missing`, 6 `quote_not_found`, 3 `no_verified_rates`, 2
+`rate_not_on_page`). Open queue 91 → 62; standing counts unchanged.
+
+**The landing.**
+
+- Pepco: 62 → 67 versions, 319 → 539 components, 215 → 290 rules. All 75 new rules are page-cited.
+- Five SOS periods stored at month precision: 2025-06, 2025-11, 2026-06, 2026-07 and 2026-11. Exactly one is active
+  (2026-11); the other four were closed in sequence by activation. Final Pepco state: 43 active, 24 superseded.
+- An `effective_precision` column was added to `tariff_versions` for month-precision periods. All 147 pre-existing version
+  rows are unchanged.
+- Additions only: Dominion (41 / 448 / 112) and Appalachian (44 / 573 / 153) unchanged, and Pepco's pre-existing rows
+  unchanged.
+- Primary totals after: 152 versions, 1,560 components, 555 rules. Bills 31, charges 894, audit runs/lines 3/96, unchanged.
+- Review queue: 62 → 113 open (new items 125–175: 49 `rate_year_missing`, 2 `rate_not_on_page`).
+- SOS accounting: 220 stored + 49 `rate_year_missing` + 2 `rate_not_on_page` = 271 components accounted for.
+
+**Guards after landing.** Pilot totals $95.75 / $101.67 / $114.45 unchanged; Appalachian RS witness $87.87 unchanged.
+
+**Replay.** Idempotent: a second run created 0 new versions, components, rules, queue items or gate rows.
+
+**Suite history (all 2026-11-11).**
+
+1. Staff console removal (the section above): 585 → 552 passed, 2 skipped.
+2. SOS landing: 552 → 561 passed, 2 skipped.
+3. Later the same day, the Dominion fixes bundle ran the suite at 568 passed, 2 skipped. Its only primary write was the SOS
+   book labels.
